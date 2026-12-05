@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- CLI: `-V --json` and `--json -V` now print the same version and schemas as `--version --json`
+  (#1664).
 - PHP: `realpath(`, `posix_getpid(`, `posix_getppid(`, `posix_getuid(`, `posix_geteuid(`,
   `posix_getgid(`, `posix_getlogin(`, `posix_uname(`, `getmygid(` and `date_default_timezone_get(`
   count as reading the environment, like `getmypid(` and `php_uname(`, so `bridge` keeps a function
