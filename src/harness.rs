@@ -2699,6 +2699,7 @@ fn args_for(
     let mut args: Vec<Value> = Vec::new();
     // The arguments before this index belong to parameters a call cannot leave out.
     let mut required = 0;
+    let mut literal = Vec::new();
     for p in params {
         match p.ts_type.as_str() {
             t if t.starts_with("len:") => continue,
@@ -2760,6 +2761,11 @@ fn args_for(
             } else {
                 v
             });
+        } else if let Some(literals) = string_literals(&p.ts_type)
+            && rng.below(100) >= 15
+        {
+            literal.push(args.len());
+            args.push(shaped(&literals, types, rng, 0));
         } else {
             args.push(value(&t, rng));
         }
@@ -2772,7 +2778,7 @@ fn args_for(
     if strings.len() >= 2 && rng.below(10) < 5 {
         let from = strings[rng.below(strings.len())];
         let to = strings[rng.below(strings.len())];
-        if from != to {
+        if from != to && !literal.contains(&to) {
             let source: Vec<char> = args[from].as_str().unwrap_or_default().chars().collect();
             if !source.is_empty() {
                 let start = rng.below(source.len());
@@ -2795,6 +2801,24 @@ fn args_for(
         args.pop();
     }
     args
+}
+
+fn string_literals(ts_type: &str) -> Option<Shape> {
+    if !ts_type.contains(['\'', '"']) {
+        return None;
+    }
+    let s = shape::parse(ts_type);
+    let fits = match &s {
+        Shape::LitStr(_) => true,
+        Shape::Union(items) => {
+            items.iter().any(|i| matches!(i, Shape::LitStr(_)))
+                && items
+                    .iter()
+                    .all(|i| matches!(i, Shape::LitStr(_) | Shape::Undefined | Shape::Null))
+        }
+        _ => false,
+    };
+    fits.then_some(s)
 }
 
 /// Class scenarios: construct, then call a random sequence of methods.
@@ -2856,6 +2880,14 @@ const KEYS: &[&str] = &[
     "a", "b", "nav", "home", "title", "2", "10", "ünï", "😀", "a.b",
 ];
 
+const DATES: &[&str] = &[
+    "1970-01-01T00:00:00.000Z",
+    "1969-07-20T20:17:40.000Z",
+    "2024-02-29T12:00:00.000Z",
+    "2021-03-04T05:06:07.089Z",
+    "Invalid",
+];
+
 /// A value that fits a TS shape. Named types resolve against `types`; recursion stops at a depth.
 fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value {
     match s {
@@ -2865,6 +2897,7 @@ fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value 
         Shape::Bool => value(&RType::Bool, rng),
         Shape::Bytes => value(&RType::Bytes, rng),
         Shape::Path => value(&RType::Path, rng),
+        Shape::Date => json!({ "$date": DATES[rng.below(DATES.len())] }),
         Shape::Null => Value::Null,
         Shape::Undefined => json!({ "$undefined": true }),
         Shape::LitStr(text) => Value::String(text.clone()),
@@ -2878,6 +2911,27 @@ fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value 
                 .map(|_| shaped(item, types, rng, depth + 1))
                 .collect(),
         ),
+        Shape::Set(item) if depth < 6 => {
+            let mut items = Vec::new();
+            for _ in 0..rng.below(4) {
+                let v = shaped(item, types, rng, depth + 1);
+                if !items.iter().any(|x| same_value_zero(x, &v)) {
+                    items.push(v);
+                }
+            }
+            json!({ "$set": items })
+        }
+        Shape::Map(key, item) if depth < 6 => {
+            let mut entries: Vec<(Value, Value)> = Vec::new();
+            for _ in 0..rng.below(4) {
+                let k = shaped(key, types, rng, depth + 1);
+                let v = shaped(item, types, rng, depth + 1);
+                if !entries.iter().any(|(x, _)| same_value_zero(x, &k)) {
+                    entries.push((k, v));
+                }
+            }
+            json!({ "$map": entries.into_iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>() })
+        }
         Shape::Tuple(items) => Value::Array(
             items
                 .iter()
@@ -2909,6 +2963,11 @@ fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value 
         // Too deep, or empty: a leaf ends the recursion.
         _ => Value::Null,
     }
+}
+
+fn same_value_zero(a: &Value, b: &Value) -> bool {
+    let zero = |v: &Value| *v == json!({ "$num": "-0" }) || v.as_f64() == Some(0.0);
+    a == b || (zero(a) && zero(b))
 }
 
 pub(crate) fn value(t: &RType, rng: &mut Rng) -> Value {
@@ -4819,6 +4878,54 @@ assert(round(new Uint8Array([1])) instanceof Uint8Array, 'bytes stay bytes')
         assert!(
             a.iter()
                 .any(|args| args.to_string().contains('😀') || args.to_string().contains('👍'))
+        );
+    }
+
+    #[test]
+    fn generates_string_literals_for_a_literal_union() {
+        let cases = generate(&f(&[("unit", "'kb' | 'mb'")]), 30, &[]);
+        assert!(cases.contains(&json!(["kb"])) && cases.contains(&json!(["mb"])));
+        let params = f(&[("unit", "'kb' | 'mb' | undefined")]).params;
+        let mut rng = Rng::new(7);
+        let hits = (0..100)
+            .filter(|_| {
+                let a = args_for(&params, &[], &mut rng)[0].clone();
+                a == "kb" || a == "mb" || a.get("$undefined").is_some()
+            })
+            .count();
+        assert!((70..100).contains(&hits), "{hits}");
+    }
+
+    #[test]
+    fn generates_sets_and_maps_as_markers() {
+        let cases = generate(
+            &f(&[
+                ("tags", "Set<number>"),
+                ("prices", "ReadonlyMap<string, number>"),
+            ]),
+            60,
+            &[],
+        );
+        let sets: Vec<&Vec<Value>> = cases
+            .iter()
+            .filter_map(|a| a[0]["$set"].as_array())
+            .collect();
+        let maps: Vec<&Vec<Value>> = cases
+            .iter()
+            .filter_map(|a| a[1]["$map"].as_array())
+            .collect();
+        assert!(sets.len() > 40 && maps.len() > 40, "{cases:?}");
+        assert!(sets.iter().any(|s| s.len() > 1));
+        assert!(sets.iter().all(|s| {
+            s.iter()
+                .filter(|x| x.as_f64() == Some(0.0) || **x == json!({ "$num": "-0" }))
+                .count()
+                < 2
+        }));
+        assert!(
+            maps.iter()
+                .flat_map(|m| m.iter())
+                .all(|e| e[0].is_string() && e.as_array().unwrap().len() == 2)
         );
     }
 
