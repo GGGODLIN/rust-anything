@@ -1577,8 +1577,9 @@ pub fn bench(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
     if opts.min_ms == 0 {
         bail!("`--min-ms` must be at least 1");
     }
-    let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
-    let manifest = Manifest::load(opts.crate_dir);
+    let crate_dir = std::path::absolute(opts.crate_dir)?;
+    let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
+    let manifest = Manifest::load(&crate_dir);
     if let Ok(manifest) = &manifest {
         check_node_flags(None, opts.resolve_from, opts.node_args, manifest)?;
     }
@@ -1590,12 +1591,12 @@ pub fn bench(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
         })
         .transpose()?;
     let opts = &BenchOptions {
+        crate_dir: &crate_dir,
         resolve_from: resolve_from.as_deref(),
         ..*opts
     };
     let manifest = manifest?;
     let mut rows = time_functions(opts, &manifest)?;
-    let crate_dir = std::path::absolute(opts.crate_dir)?;
     let diff = DiffOptions {
         crate_dir: &crate_dir,
         module: None,

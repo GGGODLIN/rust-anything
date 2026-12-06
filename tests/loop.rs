@@ -1572,6 +1572,11 @@ fn module_is_refused_for_a_python_crate() {
         .to_string(),
     )
     .unwrap();
+    let state = rust_anything::front_door::State::load(&root).unwrap();
+    assert!(
+        state.lifted && state.units.iter().any(|u| u.crate_name == "words-rs"),
+        "{state:?}"
+    );
     let lifted_gate = common::cli()
         .args(["gate", "--node-arg=--x"])
         .arg(&crate_dir)
